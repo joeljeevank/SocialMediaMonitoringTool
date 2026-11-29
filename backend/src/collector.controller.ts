@@ -5,6 +5,11 @@ import { CollectorService } from './collector.service';
 export class CollectorController {
   constructor(private readonly collectorService: CollectorService) {}
 
+  @Get('status')
+  getStatus() {
+    return this.collectorService.getDiagnostics();
+  }
+
   @Post('collect')
   collectData(@Query('accountId') accountId: number) {
     return this.collectorService.collectData(accountId);

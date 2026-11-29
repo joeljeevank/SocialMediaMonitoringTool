@@ -489,12 +489,22 @@ export class CollectorService {
     }
 
     // 2. Candidate root directories where Playwright might have installed Chromium
+    const customBrowsersPath =
+      process.env.PLAYWRIGHT_BROWSERS_PATH &&
+      process.env.PLAYWRIGHT_BROWSERS_PATH !== '0'
+        ? [process.env.PLAYWRIGHT_BROWSERS_PATH]
+        : [];
+
     const candidateRoots = [
+      ...customBrowsersPath,
       path.resolve(process.cwd(), 'node_modules', 'playwright-core', '.local-browsers'),
       path.resolve(process.cwd(), 'backend', 'node_modules', 'playwright-core', '.local-browsers'),
       path.resolve(__dirname, '..', 'node_modules', 'playwright-core', '.local-browsers'),
       path.resolve(__dirname, '..', '..', 'node_modules', 'playwright-core', '.local-browsers'),
+      '/opt/render/project/.cache/ms-playwright',
+      '/opt/render/project/src/.cache/ms-playwright',
       '/opt/render/.cache/ms-playwright',
+      path.resolve(process.cwd(), '.cache', 'ms-playwright'),
       path.join(process.env.HOME || '', '.cache', 'ms-playwright'),
       path.join(process.env.LOCALAPPDATA || '', 'ms-playwright'),
     ];
@@ -504,8 +514,9 @@ export class CollectorService {
       try {
         const items = fs.readdirSync(root);
         for (const item of items) {
-          if (!item.startsWith('chromium')) continue;
+          if (!item.startsWith('chromium') && !item.startsWith('chrome')) continue;
           const itemPath = path.join(root, item);
+          if (!fs.statSync(itemPath).isDirectory()) continue;
           const subItems = fs.readdirSync(itemPath);
           for (const sub of subItems) {
             const subPath = path.join(itemPath, sub);
@@ -515,6 +526,7 @@ export class CollectorService {
                 if (
                   file === 'chrome' ||
                   file === 'chrome.exe' ||
+                  file === 'headless_shell' ||
                   file === 'chrome-headless-shell' ||
                   file === 'chrome-headless-shell.exe'
                 ) {
@@ -527,6 +539,18 @@ export class CollectorService {
                   return fullBinary;
                 }
               }
+            } else if (
+              sub === 'chrome' ||
+              sub === 'chrome.exe' ||
+              sub === 'headless_shell' ||
+              sub === 'chrome-headless-shell'
+            ) {
+              const fullBinary = subPath;
+              if (process.platform !== 'win32') {
+                try { fs.chmodSync(fullBinary, 0o755); } catch (e) {}
+              }
+              console.log(`[CollectorService] Discovered Chromium executable: ${fullBinary}`);
+              return fullBinary;
             }
           }
         }
@@ -619,6 +643,9 @@ export class CollectorService {
             '--disable-setuid-sandbox',
             '--disable-dev-shm-usage',
             '--disable-gpu',
+            '--no-zygote',
+            '--disable-extensions',
+            '--disable-software-rasterizer',
             '--disable-blink-features=AutomationControlled',
             '--dns-result-order=ipv4first',
             '--enable-features=NetworkServiceInProcess',
@@ -678,14 +705,21 @@ export class CollectorService {
     page: Page,
     url: string,
     options: Parameters<Page['goto']>[1] = {},
-    maxRetries = 3,
+    maxRetries?: number,
   ): Promise<any> {
+    const isCloudServer =
+      process.env.NODE_ENV === 'production' ||
+      !!process.env.RENDER ||
+      (process.platform !== 'win32' && process.platform !== 'darwin' && !process.env.DISPLAY);
+    const effectiveMaxRetries = maxRetries !== undefined ? maxRetries : (isCloudServer ? 1 : 2);
+    const effectiveTimeout = options.timeout !== undefined ? options.timeout : (isCloudServer ? 25000 : 45000);
+
     let lastError: any = null;
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    for (let attempt = 1; attempt <= effectiveMaxRetries; attempt++) {
       try {
         return await page.goto(url, {
           waitUntil: 'domcontentloaded',
-          timeout: 45000,
+          timeout: effectiveTimeout,
           ...options,
         });
       } catch (err: any) {
@@ -710,10 +744,10 @@ export class CollectorService {
           msg.includes('timeout') ||
           msg.includes('net::');
 
-        if (isTransientNetworkError && attempt < maxRetries) {
+        if (isTransientNetworkError && attempt < effectiveMaxRetries) {
           const delayMs = attempt * 2000;
           console.warn(
-            `[CollectorService] Navigation to ${url} failed on attempt ${attempt}/${maxRetries} (${err.message?.split('\n')[0]}). Retrying in ${delayMs}ms...`,
+            `[CollectorService] Navigation to ${url} failed on attempt ${attempt}/${effectiveMaxRetries} (${err.message?.split('\n')[0]}). Retrying in ${delayMs}ms...`,
           );
           await page.waitForTimeout(delayMs);
           continue;
@@ -1035,12 +1069,17 @@ export class CollectorService {
           ];
         } else {
           // Personal profiles: authored posts live under /recent-activity/all/ or /recent-activity/shares/
-          candidateUrls = [
-            cleanFinalUrl + 'recent-activity/all/',
-            cleanFinalUrl + 'recent-activity/shares/',
-            cleanFinalUrl + 'recent-activity/shares/?feedView=all',
-            cleanFinalUrl,
-          ];
+          candidateUrls = isCloudServer
+            ? [
+                cleanFinalUrl + 'recent-activity/all/',
+                cleanFinalUrl + 'recent-activity/shares/',
+              ]
+            : [
+                cleanFinalUrl + 'recent-activity/all/',
+                cleanFinalUrl + 'recent-activity/shares/',
+                cleanFinalUrl + 'recent-activity/shares/?feedView=all',
+                cleanFinalUrl,
+              ];
         }
 
         for (const candidate of candidateUrls) {
@@ -1048,7 +1087,7 @@ export class CollectorService {
           try {
             await this.safeGotoWithRetry(page, candidate, {
               waitUntil: 'domcontentloaded',
-              timeout: 30000,
+              timeout: isCloudServer ? 20000 : 30000,
             });
           } catch (navErr: any) {
             console.warn(
@@ -1058,8 +1097,8 @@ export class CollectorService {
             continue;
           }
 
-          await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
-          await page.waitForTimeout(4000); // Give SPA a moment to fully render
+          await page.waitForLoadState('networkidle', { timeout: isCloudServer ? 4000 : 10000 }).catch(() => {});
+          await page.waitForTimeout(isCloudServer ? 2000 : 4000); // Give SPA a moment to fully render
 
           // If followers were not detected on profile page, extract from Activity feed page header
           if (followers === null) {
@@ -1077,7 +1116,7 @@ export class CollectorService {
           console.log('=== DEEP FEED SCROLLING: LOADING ALL AVAILABLE POSTS ===');
           let prevPostCount = 0;
           let unchangedCycles = 0;
-          const maxScrollCycles = 20;
+          const maxScrollCycles = isCloudServer ? 5 : 20;
 
           for (let cycle = 0; cycle < maxScrollCycles; cycle++) {
             try {
@@ -1090,13 +1129,13 @@ export class CollectorService {
                 if (await firstBtn.isVisible().catch(() => false)) {
                   console.log('Clicking "Show more" button to reveal older posts...');
                   await firstBtn.click({ timeout: 2000 }).catch(() => {});
-                  await page.waitForTimeout(2000);
+                  await page.waitForTimeout(isCloudServer ? 1000 : 2000);
                 }
               }
 
               // 2. Scroll down to trigger lazy loading
               await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-              await page.waitForTimeout(2000);
+              await page.waitForTimeout(isCloudServer ? 1000 : 2000);
 
               // 3. Count detected post links in DOM
               const currentPostCount = await page.evaluate(() => {
@@ -1316,6 +1355,76 @@ export class CollectorService {
       total,
       page,
       totalPages: Math.ceil(total / limit) || 1,
+    };
+  }
+
+  async getDiagnostics() {
+    const isCloudServer =
+      process.env.NODE_ENV === 'production' ||
+      !!process.env.RENDER ||
+      (process.platform !== 'win32' && process.platform !== 'darwin' && !process.env.DISPLAY);
+
+    const binaryPath = this.findChromiumExecutable();
+    let defaultPlaywrightPath: string | null = null;
+    try {
+      defaultPlaywrightPath = chromium.executablePath();
+    } catch (e: any) {
+      defaultPlaywrightPath = e.message;
+    }
+
+    const cookie = process.env.LINKEDIN_LI_AT_COOKIE;
+    const hasCookie = !!(cookie && cookie.trim().length > 10);
+    const cookieLength = cookie ? cookie.trim().length : 0;
+    const frontendUrl = process.env.FRONTEND_URL || null;
+
+    let browserLaunchTest = 'not_tested';
+    let browserError: string | null = null;
+    try {
+      const execPath = binaryPath || (typeof defaultPlaywrightPath === 'string' && fs.existsSync(defaultPlaywrightPath) ? defaultPlaywrightPath : undefined);
+      const testBrowser = await chromium.launch({
+        headless: true,
+        executablePath: execPath,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--no-zygote',
+        ],
+      });
+      const version = testBrowser.version();
+      await testBrowser.close();
+      browserLaunchTest = `success (Chromium v${version})`;
+    } catch (err: any) {
+      browserLaunchTest = 'failed';
+      browserError = err.message;
+    }
+
+    return {
+      status: 'ok',
+      timestamp: new Date().toISOString(),
+      environment: {
+        isCloudServer,
+        isRender: !!process.env.RENDER,
+        nodeEnv: process.env.NODE_ENV,
+        platform: process.platform,
+        frontendUrlConfigured: !!frontendUrl,
+        frontendUrlValue: frontendUrl,
+      },
+      linkedin: {
+        hasLiAtCookie: hasCookie,
+        cookieLength,
+        status: hasCookie
+          ? 'LINKEDIN_LI_AT_COOKIE is present.'
+          : 'LINKEDIN_LI_AT_COOKIE is MISSING in Render Environment Variables. LinkedIn collection requires this on cloud.',
+      },
+      browser: {
+        foundBinary: binaryPath || null,
+        defaultPlaywrightPath,
+        playwrightBrowsersPathEnv: process.env.PLAYWRIGHT_BROWSERS_PATH || null,
+        browserLaunchTest,
+        browserError,
+      },
     };
   }
 }

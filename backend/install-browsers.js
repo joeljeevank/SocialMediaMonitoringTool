@@ -2,30 +2,35 @@ const { execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-// Ensure Playwright installs browsers into node_modules so Render does not discard them
-process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
+// Keep existing PLAYWRIGHT_BROWSERS_PATH if provided, otherwise default to '0' (node_modules)
+const targetPath = process.env.PLAYWRIGHT_BROWSERS_PATH || '0';
+process.env.PLAYWRIGHT_BROWSERS_PATH = targetPath;
 
-console.log('[install-browsers] Setting PLAYWRIGHT_BROWSERS_PATH=0');
+console.log('[install-browsers] Using PLAYWRIGHT_BROWSERS_PATH=' + targetPath);
 
-const localBrowsersDir = path.resolve(__dirname, 'node_modules', 'playwright-core', '.local-browsers');
+const localBrowsersDir = targetPath === '0'
+  ? path.resolve(__dirname, 'node_modules', 'playwright-core', '.local-browsers')
+  : path.resolve(targetPath);
 let alreadyInstalled = false;
 
 if (fs.existsSync(localBrowsersDir)) {
-  const files = fs.readdirSync(localBrowsersDir);
-  if (files.some(f => f.startsWith('chromium') || f.startsWith('chrome'))) {
-    console.log('[install-browsers] Chromium binary already detected in ' + localBrowsersDir);
-    alreadyInstalled = true;
-  }
+  try {
+    const files = fs.readdirSync(localBrowsersDir);
+    if (files.some(f => f.startsWith('chromium') || f.startsWith('chrome'))) {
+      console.log('[install-browsers] Chromium binary already detected in ' + localBrowsersDir);
+      alreadyInstalled = true;
+    }
+  } catch (e) {}
 }
 
 if (!alreadyInstalled) {
-  console.log('[install-browsers] Installing Playwright Chromium browser binary into node_modules...');
+  console.log('[install-browsers] Installing Playwright Chromium browser binary...');
   try {
     execSync('npx playwright install chromium', {
       stdio: 'inherit',
       env: {
         ...process.env,
-        PLAYWRIGHT_BROWSERS_PATH: '0',
+        PLAYWRIGHT_BROWSERS_PATH: targetPath,
       },
     });
     console.log('[install-browsers] Playwright Chromium installation completed successfully.');
@@ -33,7 +38,7 @@ if (!alreadyInstalled) {
     console.error('[install-browsers] Error installing Playwright Chromium:', err.message);
   }
 } else {
-  console.log('[install-browsers] Skipping download, browser is already available in node_modules.');
+  console.log('[install-browsers] Skipping download, browser is already available in ' + localBrowsersDir);
 }
 
 // Ensure execution permissions on Linux/macOS
