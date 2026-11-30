@@ -98,11 +98,12 @@ export default function DashboardOverview() {
         setNewUsername('');
         fetchAccounts();
       } else {
-        alert('Failed to connect LinkedIn account. Please verify the vanity username.');
+        const errJson = await res.json().catch(() => null);
+        alert(errJson?.message || 'Failed to connect LinkedIn account. Please verify the vanity username.');
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error connecting account', error);
-      alert('Error connecting account.');
+      alert(`Error connecting account: ${error.message || 'Network error'}. Please verify your backend service is running and CORS is permitted.`);
     } finally {
       setLoading(false);
     }

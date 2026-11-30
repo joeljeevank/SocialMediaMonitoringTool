@@ -78,9 +78,8 @@ const entities = [
 
       entities,
 
-      // Development: true only when explicitly enabled
-      // Production: false
-      synchronize: process.env.TYPEORM_SYNCHRONIZE === 'true',
+      // Enable synchronize by default unless explicitly disabled, ensuring Neon PostgreSQL tables are automatically generated
+      synchronize: process.env.TYPEORM_SYNCHRONIZE !== 'false',
 
       logging: process.env.NODE_ENV !== 'production',
 

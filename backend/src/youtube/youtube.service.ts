@@ -27,6 +27,16 @@ function parseDuration(isoDuration?: string | null): string {
   return `${minStr}:${secStr}`;
 }
 
+function cleanYouTubeApiKey(key?: string): string {
+  if (!key) return '';
+  let k = key.trim().replace(/^["']|["']$/g, '');
+  // Auto-correct common font typo: lowercase 'l' instead of uppercase 'I' in 'AIzaSy'
+  if (k.startsWith('AlzaSy') || k.startsWith('alzaSy')) {
+    k = 'AIzaSy' + k.slice(6);
+  }
+  return k;
+}
+
 @Injectable()
 export class YoutubeService implements OnModuleInit {
   private readonly logger = new Logger(YoutubeService.name);
@@ -52,7 +62,7 @@ export class YoutubeService implements OnModuleInit {
       if (playlistId) {
         try {
           ch.uploadsPlaylistId = playlistId;
-          const auth = (ch.accessToken || ch.refreshToken) ? await this.getAuthenticatedClient(ch) : process.env.YOUTUBE_API_KEY;
+          const auth = (ch.accessToken || ch.refreshToken) ? await this.getAuthenticatedClient(ch) : cleanYouTubeApiKey(process.env.YOUTUBE_API_KEY);
           if (auth) {
             const yt = google.youtube({ version: 'v3', auth });
             await this.syncVideosWithApiKey(ch, yt);
@@ -345,7 +355,8 @@ export class YoutubeService implements OnModuleInit {
   }
 
   async trackChannel(identifier: string, explicitApiKey?: string): Promise<any> {
-    const apiKey = explicitApiKey || process.env.YOUTUBE_API_KEY;
+    const rawApiKey = explicitApiKey || process.env.YOUTUBE_API_KEY;
+    const apiKey = cleanYouTubeApiKey(rawApiKey);
     const parsed = this.parseIdentifier(identifier);
 
     if (apiKey) {
@@ -355,11 +366,31 @@ export class YoutubeService implements OnModuleInit {
     return this.trackChannelPublic(parsed);
   }
 
+  private async fetchChannelDirectly(
+    parsed: { type: 'handle' | 'id' | 'username' | 'search'; value: string },
+    apiKey: string,
+  ): Promise<any> {
+    const baseUrl = 'https://youtube.googleapis.com/youtube/v3/channels';
+    let url = `${baseUrl}?part=snippet,contentDetails,statistics&key=${encodeURIComponent(apiKey)}`;
+    if (parsed.type === 'id') {
+      url += `&id=${encodeURIComponent(parsed.value)}`;
+    } else if (parsed.type === 'handle') {
+      const clean = parsed.value.replace(/^@/, '');
+      url += `&forHandle=${encodeURIComponent(clean)}`;
+    } else if (parsed.type === 'username') {
+      url += `&forUsername=${encodeURIComponent(parsed.value)}`;
+    }
+
+    const resp = await axios.get(url, { timeout: 15000 });
+    return resp.data?.items?.[0] || null;
+  }
+
   private async trackChannelWithApiKey(
     parsed: { type: 'handle' | 'id' | 'username' | 'search'; value: string },
     apiKey: string,
   ): Promise<any> {
-    const youtube = google.youtube({ version: 'v3', auth: apiKey });
+    const cleanKey = cleanYouTubeApiKey(apiKey);
+    const youtube = google.youtube({ version: 'v3', auth: cleanKey });
     let channelItem: any = null;
 
     try {
@@ -409,8 +440,29 @@ export class YoutubeService implements OnModuleInit {
         }
       }
     } catch (err: any) {
-      this.logger.error(`YouTube API call failed: ${err.message}`);
-      throw new BadRequestException(`YouTube API Error: ${err.message}`);
+      const msg = err.message || '';
+      const isTransientOrSocketError =
+        msg.includes('socket hang up') ||
+        msg.includes('ECONNRESET') ||
+        msg.includes('ETIMEDOUT') ||
+        msg.includes('network');
+
+      if (isTransientOrSocketError) {
+        this.logger.warn(`googleapis call failed with "${msg}". Retrying via direct HTTPS request...`);
+        try {
+          const directItem = await this.fetchChannelDirectly(parsed, cleanKey);
+          if (directItem) {
+            channelItem = directItem;
+          }
+        } catch (directErr: any) {
+          this.logger.error(`Direct HTTPS fallback also failed: ${directErr.message}`);
+        }
+      }
+
+      if (!channelItem) {
+        this.logger.error(`YouTube API call failed: ${err.message}`);
+        throw new BadRequestException(`YouTube API Error: ${err.message}`);
+      }
     }
 
     if (!channelItem) {
@@ -755,7 +807,7 @@ export class YoutubeService implements OnModuleInit {
       }
     }
 
-    const apiKey = process.env.YOUTUBE_API_KEY;
+    const apiKey = cleanYouTubeApiKey(process.env.YOUTUBE_API_KEY);
     let subDiff = 0;
     if (apiKey) {
       const youtube = google.youtube({ version: 'v3', auth: apiKey });
@@ -919,7 +971,8 @@ export class YoutubeService implements OnModuleInit {
           await this.ensureRealtimeDailyAnalytics(channel, subDiff);
         }
       } else if (process.env.YOUTUBE_API_KEY) {
-        const youtube = google.youtube({ version: 'v3', auth: process.env.YOUTUBE_API_KEY });
+        const cleanKey = cleanYouTubeApiKey(process.env.YOUTUBE_API_KEY);
+        const youtube = google.youtube({ version: 'v3', auth: cleanKey });
         const res = await youtube.channels.list({
           part: ['statistics', 'snippet'],
           id: [channel.channelId],

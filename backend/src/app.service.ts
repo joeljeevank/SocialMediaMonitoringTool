@@ -371,49 +371,66 @@ export class AppService {
   }
 
   async connectAccount(data: { platform: string; username: string }) {
+    if (!data || !data.username || !data.username.trim()) {
+      throw new BadRequestException('Please provide a valid LinkedIn username or profile URL.');
+    }
     const platform = data.platform || 'LinkedIn';
-    const cleanUsername = data.username.trim().replace(/^@/, '').replace(/\/+$/, '');
+    let cleanUsername = data.username.trim().replace(/^@/, '').replace(/\/+$/, '');
 
-    const existing = await this.accountRepo.findOne({
-      where: {
-        platform,
-        username: cleanUsername,
-      },
-      relations: {
-        analytics: true,
-      },
-    });
-
-    if (existing) {
-      return existing;
+    // If user pasted a full LinkedIn URL, extract the vanity username / slug
+    if (cleanUsername.includes('linkedin.com/in/')) {
+      cleanUsername = cleanUsername.split('linkedin.com/in/')[1].split('/')[0].split('?')[0];
+    } else if (cleanUsername.includes('linkedin.com/company/')) {
+      cleanUsername = cleanUsername.split('linkedin.com/company/')[1].split('/')[0].split('?')[0];
     }
 
-    const newAccount = this.accountRepo.create({
-      platform,
-      username: cleanUsername,
-      profileUrl: `https://linkedin.com/in/${cleanUsername}`,
-      status: 'Connected',
-    });
+    try {
+      const existing = await this.accountRepo.findOne({
+        where: {
+          platform,
+          username: cleanUsername,
+        },
+        relations: {
+          analytics: true,
+        },
+      });
 
-    const saved = await this.accountRepo.save(newAccount);
+      if (existing) {
+        return existing;
+      }
 
-    // Seed initial analytics with zeros instead of mock data
-    const today = new Date();
-    const dateStr = today.toISOString().split('T')[0];
-    const initialAnalytics = this.analyticsRepo.create({
-      date: dateStr,
-      likes: 0,
-      comments: 0,
-      shares: 0,
-      views: 0,
-      followers: 0,
-      recentPosts: 0,
-      account: saved,
-    });
-    await this.analyticsRepo.save([initialAnalytics]);
-    this.invalidateAccountsCache();
+      const newAccount = this.accountRepo.create({
+        platform,
+        username: cleanUsername,
+        profileUrl: `https://linkedin.com/in/${cleanUsername}`,
+        status: 'Connected',
+      });
 
-    return saved;
+      const saved = await this.accountRepo.save(newAccount);
+
+      // Seed initial analytics with zeros instead of mock data
+      const today = new Date();
+      const dateStr = today.toISOString().split('T')[0];
+      const initialAnalytics = this.analyticsRepo.create({
+        date: dateStr,
+        likes: 0,
+        comments: 0,
+        shares: 0,
+        views: 0,
+        followers: 0,
+        recentPosts: 0,
+        account: saved,
+      });
+      await this.analyticsRepo.save([initialAnalytics]);
+      this.invalidateAccountsCache();
+
+      return saved;
+    } catch (err: any) {
+      console.error('[AppService] connectAccount database error:', err);
+      throw new BadRequestException(
+        `Failed to connect account: ${err.message || 'Database error'}. Ensure database connection is active.`,
+      );
+    }
   }
 
   async getAccounts() {
